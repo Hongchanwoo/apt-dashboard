@@ -127,15 +127,18 @@
     <div class="card">
       <h1>서울 아파트 전세 실거래 대시보드</h1>
       <p class="sub">2025-07 ~ 2026-06 국토교통부 실거래 데이터(data.csv)를 불러와서 봅니다.</p>
-      <p>아래 버튼을 눌러 이 폴더의 <b>data.csv</b>를 선택하세요.</p>
-      <label class="file-label">
-        <input type="file" id="fileInput" accept=".csv,text/csv" hidden>
-        <span class="btn primary" role="button" tabindex="0" id="fileBtn">data.csv 선택</span>
-      </label>
       <div class="progress" id="progress" hidden><div id="progressBar"></div></div>
       <p class="muted" id="progressText"></p>
       <p class="err" id="loadError" hidden></p>
-      <p class="muted" style="margin-top:18px">파일은 내 컴퓨터 안에서만 읽고, 어디로도 전송하지 않습니다.</p>
+      <!-- 자동으로 불러오지 못했을 때(예: HTML 파일을 더블클릭해 연 경우)만 보입니다 -->
+      <div id="manualPick" hidden>
+        <p>아래 버튼을 눌러 <b>data.csv</b>를 직접 선택하세요.</p>
+        <label class="file-label">
+          <input type="file" id="fileInput" accept=".csv,text/csv" hidden>
+          <span class="btn primary" role="button" tabindex="0" id="fileBtn">data.csv 선택</span>
+        </label>
+        <p class="muted" style="margin-top:18px">고른 파일은 내 컴퓨터 안에서만 읽고, 어디로도 전송하지 않습니다.</p>
+      </div>
     </div>
   </section>
 
@@ -397,17 +400,61 @@ function showError(msg) {
   $('progressText').textContent = '';
 }
 
-function loadFile(file) {
+function setProgress(p, text) {
+  $('progressBar').style.width = p + '%';
+  $('progressText').textContent = text;
+}
+
+// 불러오기 시작 전 공통 준비. 라이브러리가 없으면 false
+function beginLoad(text) {
   $('loadError').hidden = true;
   if (typeof Papa === 'undefined' || typeof Chart === 'undefined') {
     showError('화면에 필요한 라이브러리를 불러오지 못했습니다. 인터넷 연결을 확인한 뒤 페이지를 새로고침하세요.');
-    return;
+    return false;
   }
-  ROWS = []; skippedSale = 0;
-  let headerChecked = false, aborted = false;
   $('progress').hidden = false;
-  $('progressBar').style.width = '0%';
-  $('progressText').textContent = '읽는 중… 0%';
+  setProgress(0, text);
+  return true;
+}
+
+// 페이지와 같은 위치의 data.csv를 자동으로 내려받습니다 (GitHub Pages, 로컬 서버)
+async function loadFromUrl() {
+  if (!beginLoad('data.csv 내려받는 중…')) return;
+  try {
+    const res = await fetch('data.csv', { cache: 'no-cache' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    // 내려받은 바이트를 모두 모은 뒤 한 번에 UTF-8로 바꿉니다 (한글이 조각 경계에서 깨지지 않도록)
+    const total = Number(res.headers.get('Content-Length')) || 0;
+    const parts = [];
+    let received = 0;
+    if (res.body && res.body.getReader) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        parts.push(value);
+        received += value.length;
+        const mb = (received / 1e6).toFixed(1);
+        // 서버가 압축해서 보내면 Content-Length가 실제 크기보다 작아 %를 계산할 수 없습니다
+        if (total && received <= total) setProgress(Math.round(received / total * 90), `data.csv 내려받는 중… ${Math.round(received / total * 100)}%`);
+        else setProgress(60, `data.csv 내려받는 중… ${mb}MB`);
+      }
+    } else {
+      parts.push(new Uint8Array(await res.arrayBuffer()));
+    }
+    const text = new TextDecoder('utf-8').decode(await new Blob(parts).arrayBuffer());
+    setProgress(90, '거래 정리 중…');
+    setTimeout(() => parseText(text.replace(/^﻿/, '')), 30);
+  } catch (e) {
+    // HTML 파일을 더블클릭해 열었거나(file://) 파일이 없으면 직접 선택하게 합니다
+    $('progress').hidden = true;
+    $('progressText').textContent = 'data.csv를 자동으로 불러오지 못했습니다.';
+    $('manualPick').hidden = false;
+  }
+}
+
+function loadFile(file) {
+  if (!beginLoad('읽는 중… 0%')) return;
 
   // 파일 전체를 UTF-8 글자로 먼저 읽습니다.
   // (조각 단위로 읽으면 조각 경계에서 한글 글자가 잘려 일부 행이 깨지기 때문입니다)
@@ -425,8 +472,12 @@ function loadFile(file) {
     setTimeout(() => parseText(String(reader.result).replace(/^﻿/, '')), 30);
   };
   reader.readAsText(file, 'UTF-8');
+}
 
-  function parseText(text) {
+// CSV 글자를 거래 목록(ROWS)으로 바꿉니다
+function parseText(text) {
+  ROWS = []; skippedSale = 0;
+  let headerChecked = false, aborted = false;
   Papa.parse(text, {
     header: true,
     skipEmptyLines: true,
@@ -467,12 +518,14 @@ function loadFile(file) {
     },
     error: (err) => showError(`파일을 읽지 못했습니다: ${err.message || err}`),
   });
-  }
 }
 
 $('fileInput').addEventListener('change', (e) => { const f = e.target.files[0]; if (f) loadFile(f); e.target.value = ''; });
 $('fileBtn').addEventListener('click', () => $('fileInput').click());
 $('fileBtn').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('fileInput').click(); } });
+
+// 페이지가 열리면 바로 data.csv를 자동으로 불러옵니다
+loadFromUrl();
 
 /* ───────── 2. 대시보드 시작 ───────── */
 function startDashboard() {
